@@ -1,141 +1,375 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 playfield
-// is scaled to fit the window and centred, the margin filled with the backdrop colour. Flat
-// rectangles and circles, canvas text for the HUD and the panels. Text that holds a number is
-// rebuilt only when the number changes, so a frame allocates nothing.
-import { FIELD, FONT, LIVES, PALETTE } from './config.js';
-import { KIND_COIN } from './world.js';
+// Everything on the canvas: the frame, the board, terrain art, unit silhouettes, range overlays,
+// threat shading and floating numbers. One dark palette, amber and teal accents, no images.
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
+import { terrainAt, key } from './grid.js';
+import { drawTerrain, drawFallen, hash } from './terrain.js';
 
-/** The panel's width; its height grows with its lines: room for the title, the lines and the prompt. */
-const PANEL = { width: 600, top: 134, line: 34, bottom: 70 };
-const LIFE_SIZE = 20;
-const LIFE_GAP = 8;
+export const W = 1280;
+export const H = 720;
+export const BOARD = { x: 48, y: 104, tile: 58 };
+export const PANEL = { x: 658, y: 100, w: 598, h: 600 };
 
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
+export const C = {
+  void: '#06080c', ink: '#e6edf7', dim: '#93a2b6', faint: '#5f6f85',
+  panel: '#0e141d', panelHi: '#131c27', line: '#22303f', lineHi: '#31445a',
+  amber: '#f2a84a', amberDeep: '#b87b32', teal: '#4fd6c0', tealDeep: '#2f8a7e',
+  rust: '#c9504d', rustDeep: '#7c332f', ivory: '#e8dfc8', shield: '#8fb8e8',
+};
+
+export const sans = (px, weight = 600) => `${weight} ${px}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
+export const mono = (px, weight = 700) => `${weight} ${px}px ui-monospace, "SF Mono", Menlo, Consolas, monospace`;
+
+const TILE = BOARD.tile;
+
+export function tileXY(x, y) {
+  return { px: BOARD.x + x * TILE, py: BOARD.y + y * TILE };
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const scoreLabel = cachedLabel('Score ');
-  const levelLabel = cachedLabel('Level ');
-  const finalLabel = cachedLabel('Score ');
-  const bestLabel = cachedLabel('Best ');
+export function tileAtPoint(mx, my) {
+  const x = Math.floor((mx - BOARD.x) / TILE);
+  const y = Math.floor((my - BOARD.y) / TILE);
+  return x >= 0 && x < 10 && y >= 0 && y < 10 ? { x, y } : null;
+}
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+export function label(ctx, str, x, y, { font = sans(12), fill = C.ink, align = 'left', spacing = 0, alpha = 1 } = {}) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = font;
+  ctx.fillStyle = fill;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'alphabetic';
+  if (spacing && 'letterSpacing' in ctx) ctx.letterSpacing = `${spacing}px`;
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+export function box(ctx, x, y, w, h, r, fill, stroke, lw = 1) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  if (fill) {
+    ctx.fillStyle = fill;
+    ctx.fill();
   }
-
-  const fonts = new Map();
-  function text(value, x, y, size, color, align) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.fillText(value, x, y);
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lw;
+    ctx.stroke();
   }
+}
 
-  function drawField(state) {
-    context.fillStyle = PALETTE.sky;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    context.fillStyle = PALETTE.ground;
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
+/** The page behind everything: deep void, a cold glow under the board, drifting cinders. */
+export function drawBackdrop(ctx, time) {
+  ctx.fillStyle = C.void;
+  ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(340, 380, 40, 340, 380, 660);
+  glow.addColorStop(0, 'rgba(38,58,82,0.55)');
+  glow.addColorStop(0.55, 'rgba(16,24,34,0.32)');
+  glow.addColorStop(1, 'rgba(6,8,12,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.fillStyle = 'rgba(242,168,74,0.7)';
+  for (let i = 0; i < 26; i += 1) {
+    const seed = hash(i, 3);
+    const drift = (time * 0.000012 * (0.4 + seed) + seed) % 1;
+    const y = 700 - drift * 720;
+    const x = 40 + hash(i, 7) * 1200 + Math.sin(time * 0.0004 + i) * 12;
+    ctx.globalAlpha = 0.05 + 0.1 * (1 - drift) * seed;
+    ctx.beginPath();
+    ctx.arc(x, y, 1 + seed * 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
 
-    const items = state.items;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      if (item.kind === KIND_COIN) {
-        context.fillStyle = PALETTE.coin;
-        context.beginPath();
-        context.arc(item.x + item.width / 2, item.y + item.height / 2, item.width / 2, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillStyle = PALETTE.block;
-        context.fillRect(item.x, item.y, item.width, item.height);
-      }
+export function drawBoard(ctx, state, time) {
+  const x = BOARD.x;
+  const y = BOARD.y;
+  const w = TILE * 10;
+  const h = TILE * 10;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.75)';
+  ctx.shadowBlur = 46;
+  ctx.shadowOffsetY = 14;
+  ctx.fillStyle = '#0a1018';
+  ctx.beginPath();
+  ctx.roundRect(x - 20, y - 20, w + 40, h + 40, 9);
+  ctx.fill();
+  ctx.restore();
+  // The map edge: a hatched band, so the board ends where the world does.
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(x - 20, y - 20, w + 40, h + 40, 9);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(126,158,192,0.10)';
+  ctx.lineWidth = 5;
+  for (let i = -h - 40; i < w + 40; i += 15) {
+    ctx.beginPath();
+    ctx.moveTo(x - 20 + i, y - 20);
+    ctx.lineTo(x - 20 + i + h + 40, y + h + 20);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = C.lineHi;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x - 6, y - 6, w + 12, h + 12, 5);
+  ctx.stroke();
+  ctx.fillStyle = '#0b121a';
+  ctx.fillRect(x, y, w, h);
+  for (let ty = 0; ty < 10; ty += 1) {
+    for (let tx = 0; tx < 10; tx += 1) drawTile(ctx, state, tx, ty, time);
+  }
+  ctx.strokeStyle = 'rgba(150,180,210,0.18)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1);
+  for (let i = 0; i < 10; i += 1) {
+    const p = tileXY(i, 0);
+    label(ctx, 'ABCDEFGHIJ'[i], p.px + TILE / 2, y - 9, { font: mono(9, 600), fill: 'rgba(147,162,182,0.5)', align: 'center' });
+    label(ctx, String(i + 1), x - 12, p.py + TILE / 2 + 3, { font: mono(9, 600), fill: 'rgba(147,162,182,0.5)', align: 'right' });
+  }
+  for (const f of state.fallen) drawFallen(ctx, f);
+}
+
+function drawTile(ctx, state, tx, ty, time) {
+  const p = tileXY(tx, ty);
+  const t = terrainAt(state, tx, ty);
+  const alt = (tx + ty) % 2 === 0;
+  const bases = {
+    ash: alt ? '#131b25' : '#111821',
+    rubble: alt ? '#161e29' : '#141b25',
+    ford: alt ? '#0e1e29' : '#0c1a24',
+    ridge: alt ? '#1c2634' : '#19222f',
+    fire: alt ? '#1e1519' : '#1a1216',
+  };
+  ctx.fillStyle = bases[t.id] ?? bases.ash;
+  ctx.fillRect(p.px, p.py, TILE, TILE);
+  ctx.strokeStyle = 'rgba(120,150,185,0.07)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(p.px + 0.5, p.py + 0.5, TILE - 1, TILE - 1);
+  drawTerrain(ctx, t.id, p, tx, ty, time);
+}
+
+/** The little badge that says which class a body is. */
+export function drawGlyph(ctx, kind, cx, cy, s, color) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = color;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1, s * 0.28);
+  ctx.beginPath();
+  if (kind === 'shield') {
+    ctx.moveTo(0, -s);
+    ctx.lineTo(s * 0.85, -s * 0.45);
+    ctx.lineTo(s * 0.62, s * 0.55);
+    ctx.lineTo(0, s);
+    ctx.lineTo(-s * 0.62, s * 0.55);
+    ctx.lineTo(-s * 0.85, -s * 0.45);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'spear') {
+    ctx.moveTo(-s * 0.7, s * 0.85);
+    ctx.lineTo(s * 0.45, -s * 0.35);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(s * 0.2, -s * 0.9);
+    ctx.lineTo(s, -s * 0.9);
+    ctx.lineTo(s * 0.45, -s * 0.1);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'flame') {
+    ctx.moveTo(0, -s);
+    ctx.quadraticCurveTo(s * 0.9, 0, s * 0.3, s * 0.8);
+    ctx.quadraticCurveTo(0, s * 1.1, -s * 0.3, s * 0.8);
+    ctx.quadraticCurveTo(-s * 0.9, 0, 0, -s);
+    ctx.fill();
+  } else if (kind === 'axe') {
+    ctx.moveTo(-s * 0.5, s);
+    ctx.lineTo(s * 0.2, -s * 0.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(0, -s * 0.9);
+    ctx.lineTo(s * 0.95, -s * 0.5);
+    ctx.lineTo(s * 0.15, -s * 0.1);
+    ctx.closePath();
+    ctx.fill();
+  } else if (kind === 'flask') {
+    ctx.arc(0, s * 0.3, s * 0.65, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(-s * 0.22, -s, s * 0.44, s * 0.8);
+  } else {
+    ctx.moveTo(-s, s * 0.6);
+    ctx.lineTo(-s * 0.6, -s * 0.9);
+    ctx.lineTo(-s * 0.15, s * 0.1);
+    ctx.lineTo(0, -s);
+    ctx.lineTo(s * 0.2, s * 0.1);
+    ctx.lineTo(s * 0.6, -s * 0.9);
+    ctx.lineTo(s, s * 0.6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- overlays
+
+function boundary(ctx, keys, color, lw, dash) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  if (dash) ctx.setLineDash(dash);
+  ctx.beginPath();
+  for (const k of keys) {
+    const [x, y] = k.split(',').map(Number);
+    const p = tileXY(x, y);
+    if (!keys.has(key(x, y - 1))) {
+      ctx.moveTo(p.px + 2, p.py + 2);
+      ctx.lineTo(p.px + TILE - 2, p.py + 2);
     }
-
-    const player = state.player;
-    // Blink while invulnerable after a hit: hidden on every other tenth of a second.
-    if (player.invulnerable === 0 || Math.floor(player.invulnerable * 10) % 2 === 1) {
-      context.fillStyle = PALETTE.player;
-      context.fillRect(player.x, player.y, player.width, player.height);
+    if (!keys.has(key(x, y + 1))) {
+      ctx.moveTo(p.px + 2, p.py + TILE - 2);
+      ctx.lineTo(p.px + TILE - 2, p.py + TILE - 2);
+    }
+    if (!keys.has(key(x - 1, y))) {
+      ctx.moveTo(p.px + 2, p.py + 2);
+      ctx.lineTo(p.px + 2, p.py + TILE - 2);
+    }
+    if (!keys.has(key(x + 1, y))) {
+      ctx.moveTo(p.px + TILE - 2, p.py + 2);
+      ctx.lineTo(p.px + TILE - 2, p.py + TILE - 2);
     }
   }
+  ctx.stroke();
+  ctx.restore();
+}
 
-  function drawHud(state) {
-    context.textBaseline = 'top';
-    text(scoreLabel(state.score), 24, 20, 28, PALETTE.text, 'left');
-    text(levelLabel(state.level), FIELD.width / 2, 20, 28, PALETTE.text, 'center');
-    const firstLife = FIELD.width - 24 - LIVES * (LIFE_SIZE + LIFE_GAP) + LIFE_GAP;
-    text('Lives', firstLife - 12, 20, 28, PALETTE.text, 'right');
-    for (let life = 0; life < LIVES; life += 1) {
-      context.fillStyle = life < state.lives ? PALETTE.player : PALETTE.ground;
-      context.fillRect(firstLife + life * (LIFE_SIZE + LIFE_GAP), 24, LIFE_SIZE, LIFE_SIZE);
-    }
+function wash(ctx, keys, fill) {
+  ctx.fillStyle = fill;
+  for (const k of keys) {
+    const [x, y] = k.split(',').map(Number);
+    const p = tileXY(x, y);
+    ctx.fillRect(p.px + 2, p.py + 2, TILE - 4, TILE - 4);
   }
+}
 
-  function drawPanel(title, lines, prompt) {
-    const height = PANEL.top + lines.length * PANEL.line + PANEL.bottom;
-    const x = (FIELD.width - PANEL.width) / 2;
-    const y = (FIELD.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, PANEL.width, height);
-    context.textBaseline = 'alphabetic';
-    text(title, FIELD.width / 2, y + 78, 48, PALETTE.text, 'center');
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], FIELD.width / 2, y + PANEL.top + index * PANEL.line, 22, PALETTE.muted, 'center');
+export function drawMoveRange(ctx, keys) {
+  if (!keys || keys.size === 0) return;
+  wash(ctx, keys, 'rgba(242,168,74,0.14)');
+  boundary(ctx, keys, 'rgba(242,168,74,0.55)', 1.6);
+}
+
+export function drawAttackRange(ctx, keys, faint = false) {
+  if (!keys || keys.size === 0) return;
+  wash(ctx, keys, faint ? 'rgba(79,214,192,0.05)' : 'rgba(79,214,192,0.10)');
+  boundary(ctx, keys, faint ? 'rgba(79,214,192,0.28)' : 'rgba(79,214,192,0.55)', 1.5, [5, 4]);
+}
+
+export function drawThreat(ctx, keys) {
+  if (!keys) return;
+  for (const k of keys) {
+    const [x, y] = k.split(',').map(Number);
+    const p = tileXY(x, y);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(p.px + 2, p.py + 2, TILE - 4, TILE - 4);
+    ctx.clip();
+    ctx.fillStyle = 'rgba(201,80,77,0.13)';
+    ctx.fillRect(p.px, p.py, TILE, TILE);
+    ctx.strokeStyle = 'rgba(201,80,77,0.26)';
+    ctx.lineWidth = 1.4;
+    for (let i = -TILE; i < TILE; i += 9) {
+      ctx.beginPath();
+      ctx.moveTo(p.px + i, p.py + TILE);
+      ctx.lineTo(p.px + i + TILE, p.py);
+      ctx.stroke();
     }
-    text(prompt, FIELD.width / 2, y + height - 40, 24, PALETTE.coin, 'center');
+    ctx.restore();
   }
+}
 
-  const TITLE_LINES = ['Dodge the red blocks. Catch the gold coins.', 'Move with ← → or A D.  Pause with P.', ''];
-  const PAUSED_LINES = ['The blocks will wait for you.'];
-  const OVER_LINES = ['', ''];
-
-  /** Paint one frame: the field, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawField(state);
-    if (screen === SCREEN_TITLE) {
-      TITLE_LINES[2] = bestLabel(best);
-      drawPanel('Block Dodger', TITLE_LINES, 'Press Space or click to start');
-      return;
-    }
-    drawHud(state);
-    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume');
-    else if (screen === SCREEN_OVER) {
-      OVER_LINES[0] = finalLabel(state.score);
-      OVER_LINES[1] = bestLabel(best);
-      drawPanel('Game over', OVER_LINES, 'Press Space or click to play again');
-    }
+export function drawPath(ctx, path, color = C.amber) {
+  if (!path || path.length < 2) return;
+  ctx.save();
+  ctx.fillStyle = color;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const p = tileXY(path[i].x, path[i].y);
+    ctx.globalAlpha = 0.25 + (0.5 * i) / path.length;
+    ctx.beginPath();
+    ctx.arc(p.px + TILE / 2, p.py + TILE / 2, 2.6, 0, Math.PI * 2);
+    ctx.fill();
   }
+  const end = tileXY(path[path.length - 1].x, path[path.length - 1].y);
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(end.px + TILE / 2, end.py + TILE / 2, 9, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
 
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw };
+export function drawTargetMark(ctx, x, y, color = C.rust) {
+  const p = tileXY(x, y);
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.4;
+  const c = 12;
+  const o = 4;
+  for (const [sx, sy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const bx = p.px + sx * (TILE - o * 2) + o;
+    const by = p.py + sy * (TILE - o * 2) + o;
+    ctx.beginPath();
+    ctx.moveTo(bx + (sx ? -c : c), by);
+    ctx.lineTo(bx, by);
+    ctx.lineTo(bx, by + (sy ? -c : c));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+export function drawActiveRing(ctx, unit, time) {
+  if (!unit) return;
+  const p = tileXY(unit.x, unit.y);
+  const pulse = 0.55 + Math.sin(time * 0.005) * 0.18;
+  ctx.save();
+  ctx.strokeStyle = C.amber;
+  ctx.lineWidth = 2.2;
+  ctx.globalAlpha = pulse;
+  ctx.beginPath();
+  ctx.roundRect(p.px + 1, p.py + 1, TILE - 2, TILE - 2, 4);
+  ctx.stroke();
+  ctx.globalAlpha = Math.min(1, pulse + 0.25);
+  ctx.fillStyle = C.amber;
+  ctx.beginPath();
+  ctx.moveTo(p.px + TILE / 2 - 5, p.py - 2);
+  ctx.lineTo(p.px + TILE / 2 + 5, p.py - 2);
+  ctx.lineTo(p.px + TILE / 2, p.py + 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+export function drawFx(ctx, state) {
+  for (const f of state.fx) {
+    const p = tileXY(f.x, f.y);
+    const k = Math.min(1, f.t / f.dur);
+    const alpha = k < 0.7 ? 1 : 1 - (k - 0.7) / 0.3;
+    const rise = k * 26;
+    const tone = {
+      dmg: '#ff9a8a', fire: '#ffbe6a', heal: '#8bf0b0', shield: '#a9c9ff',
+      miss: '#c3cfdd', mark: '#f2d06a',
+    }[f.tone] ?? '#ffffff';
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, alpha);
+    ctx.font = mono(f.text.length > 4 ? 11 : 17, 800);
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(4,7,11,0.85)';
+    ctx.strokeText(f.text, p.px + TILE / 2, p.py + 24 - rise);
+    ctx.fillStyle = tone;
+    ctx.fillText(f.text, p.px + TILE / 2, p.py + 24 - rise);
+    ctx.restore();
+  }
 }
